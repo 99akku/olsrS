@@ -370,6 +370,39 @@ int main(int argc, char *argv[]) {
         perror("bind (Port 698 benoetigt Root-Rechte)");
         close(sock_fd);
         return 1;
+            time_t last_hello = 0;
+    time_t last_tc = 0;
+    syslog(LOG_INFO, "olsrsd gestartet (Port %d, Probe-Intervall %ds)", OLSRS_PORT, PROBE_INTERVAL_SEC);
+
+    while (running) {
+        int nfds = epoll_wait(epoll_fd, events, 8, 500);
+
+        for (int i = 0; i < nfds; i++) {
+            if (events[i].data.fd == sock_fd) {
+                process_incoming_packet(sock_fd);
+            }
+        }
+
+        time_t now = time(NULL);
+        if (now - last_hello >= HELLO_INTERVAL_SEC) {
+            send_hello_broadcast(sock_fd);
+            run_periodic_tasks(sock_fd);
+            last_hello = now;
+        }
+        if (now - last_tc >= TC_INTERVAL_SEC) {
+            send_tc_broadcast(sock_fd);
+            last_tc = now;
+        }
+    }
+
+    syslog(LOG_INFO, "olsrsd sauber beendet.");
+    free(events);
+    close(epoll_fd);
+    close(sock_fd);
+    closelog();
+    return 0;
+}
+
     }
 
     int epoll_fd = epoll_create1(0);
