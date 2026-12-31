@@ -1,420 +1,267 @@
 #define _GNU_SOURCE
 #include "olsrs.h"
 #include "routing.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <errno.h>
 #include <signal.h>
 #include <syslog.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
 #include <arpa/inet.h>
+static volatile bool active = true;
+static struct neighbor_entry peers[MAX_NEIGHBORS];
+static uint32_t my_id = 0;
+static uint16_t my_seq = 0;
 
-static volatile bool running = true;
-static struct neighbor_entry neighbors[MAX_NEIGHBORS];
-static uint32_t local_node_id = 0;
-static uint16_t local_seq_num = 0;
-static uint32_t local_probe_counter = 1;
-
-static void handle_signal(int sig) {
+static void on_stop(int sig) {
     (void)sig;
-    running = false;
+    active = false;
 }
 
-/* Nanosekunden-Zeitstempel für hochpräzise 10G/100G-Burst-Messung */
-static uint64_t get_monotonic_ns(void) {
+static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
-
-/* =========================================================================
- * SPEED-SCORE BERECHNUNG (Hoch = besser, nach oben offen)
- * ========================================================================= */
-static float calculate_speed_score(struct neighbor_entry *nb) {
-    if (nb->is_legacy_olsrd) {
-        float reserve = nb->packet_reliability * LEGACY_MAX_SCORE;
-        return (reserve > LEGACY_MAX_SCORE) ? LEGACY_MAX_SCORE : reserve;
+static float calc_score(struct neighbor_entry *p) {
+    if (p->is_legacy_olsrd) {
+        float res = p->packet_reliability * LEGACY_MAX_SCORE;
+        return (res > LEGACY_MAX_SCORE) ? LEGACY_MAX_SCORE : res;
     }
-
-    float rel = nb->packet_reliability;
-    return nb->measured_bw_mbps * (rel * rel);
+    float r = p->packet_reliability;
+    return p->measured_bw_mbps * (r * r);
 }
 
-static struct neighbor_entry *get_or_create_neighbor(uint32_t node_id, struct in_addr ip, bool is_legacy) {
-    int free_slot = -1;
-
+static struct neighbor_entry *find_peer(uint32_t id, struct in_addr ip, bool legacy) {
+    int empty = -1;
     for (int i = 0; i < MAX_NEIGHBORS; i++) {
-        if (neighbors[i].active && neighbors[i].node_id == node_id) {
-            return &neighbors[i];
-        }
-        if (!neighbors[i].active && free_slot == -1) {
-            free_slot = i;
-        }
+        if (peers[i].active && peers[i].node_id == id) return &peers[i];
+        if (!peers[i].active && empty == -1) empty = i;
     }
+    if (empty == -1) return NULL;
 
-    if (free_slot == -1) return NULL;
-
-    struct neighbor_entry *nb = &neighbors[free_slot];
-    memset(nb, 0, sizeof(*nb));
-    nb->active = true;
-    nb->node_id = node_id;
-    nb->ip_addr = ip;
-    nb->is_legacy_olsrd = is_legacy;
-    nb->packet_reliability = 1.0f;
-    nb->measured_bw_mbps = is_legacy ? 1.0f : 100.0f;
-    nb->last_seen = time(NULL);
-    nb->last_probe_sent = 0;
-
-    char ip_str[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &ip, ip_str, sizeof(ip_str));
-    syslog(LOG_INFO, "Neuer Nachbar: %s (%s)", ip_str, is_legacy ? "LEGACY Reserve" : "olsrS");
-    return nb;
+    struct neighbor_entry *p = &peers[empty];
+    memset(p, 0, sizeof(*p));
+    p->active = true;
+    p->node_id = id;
+    p->ip_addr = ip;
+    p->is_legacy_olsrd = legacy;
+    p->packet_reliability = 1.0f;
+    p->measured_bw_mbps = legacy ? 1.0f : 100.0f;
+    p->last_seen = time(NULL);
+    return p;
 }
-
-/* =========================================================================
- * 10-MINUTEN MINI-SPEEDTEST (Burst senden & auswerten)
- * ========================================================================= */
-static void send_speed_probe_burst(int sock_fd, struct neighbor_entry *nb) {
-    uint8_t buf[sizeof(struct olsrs_pkt_header) + sizeof(struct olsrs_probe_pkt)];
-    memset(buf, 0xAA, sizeof(buf));
-
-    struct olsrs_pkt_header *hdr = (struct olsrs_pkt_header *)buf;
-    struct olsrs_probe_pkt *prb = (struct olsrs_probe_pkt *)(buf + sizeof(struct olsrs_pkt_header));
-
-    uint32_t pid = ++local_probe_counter;
-    hdr->magic = htons(OLSRS_MAGIC);
-    hdr->version = OLSRS_VERSION;
-    hdr->msg_type = MSG_TYPE_PROBE;
-    hdr->sender_id = local_node_id;
-    hdr->payload_len = htons(sizeof(struct olsrs_probe_pkt));
-
-    prb->probe_id = htonl(pid);
-    prb->total_pkts = PROBE_BURST_COUNT;
-
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(OLSRS_PORT);
-    dst.sin_addr = nb->ip_addr;
-
+static void run_probe(int fd, struct neighbor_entry *p) {
+    uint8_t pkt[sizeof(struct olsrs_pkt_header) + sizeof(struct olsrs_probe_pkt)];
+    memset(pkt, 0x55, sizeof(pkt));
+    struct olsrs_pkt_header *h = (struct olsrs_pkt_header *)pkt;
+    struct olsrs_probe_pkt *b = (struct olsrs_probe_pkt *)(pkt + sizeof(*h));
+    static uint32_t pid = 1;
+    h->magic = htons(OLSRS_MAGIC);
+    h->version = OLSRS_VERSION;
+    h->msg_type = MSG_TYPE_PROBE;
+    h->sender_id = my_id;
+    h->payload_len = htons(sizeof(*b));
+    b->probe_id = htonl(++pid);
+    b->total_pkts = PROBE_BURST_COUNT;
+    /* Zieladresse des Nachbarn vorbereiten und den 10-Paket-Burst abfeuern */
+    struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(OLSRS_PORT), .sin_addr = p->ip_addr };
     for (uint8_t i = 0; i < PROBE_BURST_COUNT; i++) {
-        hdr->seq_num = htons(i);
-        prb->pkt_index = i;
-        sendto(sock_fd, buf, sizeof(buf), 0, (struct sockaddr *)&dst, sizeof(dst));
+        h->seq_num = htons(i);
+        b->pkt_index = i;
+        sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst));
     }
-    nb->last_probe_sent = time(NULL);
+    p->last_probe_sent = time(NULL);
 }
 
-static void send_probe_reply(int sock_fd, struct in_addr dst_ip, uint32_t probe_id, float mbps) {
-    uint8_t buf[sizeof(struct olsrs_pkt_header) + sizeof(struct olsrs_probe_reply)];
-    struct olsrs_pkt_header *hdr = (struct olsrs_pkt_header *)buf;
-    struct olsrs_probe_reply *rep = (struct olsrs_probe_reply *)(buf + sizeof(struct olsrs_pkt_header));
+/* Sendet die gemessene Bandbreite (in Mbit/s) an den Nachbarn zurück */
+static void send_reply(int fd, struct in_addr ip, uint32_t pid, float mbps) {
+    uint8_t pkt[sizeof(struct olsrs_pkt_header) + sizeof(struct olsrs_probe_reply)];
+    struct olsrs_pkt_header *h = (struct olsrs_pkt_header *)pkt;
+    struct olsrs_probe_reply *r = (struct olsrs_probe_reply *)(pkt + sizeof(*h));
 
-    hdr->magic = htons(OLSRS_MAGIC);
-    hdr->version = OLSRS_VERSION;
-    hdr->msg_type = MSG_TYPE_PROBE_REPLY;
-    hdr->sender_id = local_node_id;
-    hdr->seq_num = 0;
-    hdr->payload_len = htons(sizeof(struct olsrs_probe_reply));
+    h->magic = htons(OLSRS_MAGIC);
+    h->version = OLSRS_VERSION;
+    h->msg_type = MSG_TYPE_PROBE_REPLY;
+    h->sender_id = my_id;
+    h->seq_num = 0;
+    h->payload_len = htons(sizeof(*r));
 
-    rep->probe_id = htonl(probe_id);
-    rep->measured_mbps = mbps;
+    r->probe_id = htonl(pid);
+    r->measured_mbps = mbps;
 
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(OLSRS_PORT);
-    dst.sin_addr = dst_ip;
-
-    sendto(sock_fd, buf, sizeof(buf), 0, (struct sockaddr *)&dst, sizeof(dst));
+    struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(OLSRS_PORT), .sin_addr = ip };
+    sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst));
 }
-/* =========================================================================
- * PAKET-EMPFANG (HELLO, TC, 10-Min-PROBE, PROBE_REPLY & Legacy olsrd v1)
- * ========================================================================= */
-static void process_incoming_packet(int sock_fd) {
+/* Verarbeitet eingehende olsrS- und alte olsrd-Pakete */
+static void handle_rx(int fd) {
     uint8_t buf[2048];
-    struct sockaddr_in src_addr;
-    socklen_t addr_len = sizeof(src_addr);
+    struct sockaddr_in src;
+    socklen_t slen = sizeof(src);
+    ssize_t len = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen);
+    if (len < 4 || src.sin_addr.s_addr == my_id) return;
 
-    ssize_t len = recvfrom(sock_fd, buf, sizeof(buf), 0,
-                           (struct sockaddr *)&src_addr, &addr_len);
-    if (len < 4) return;
-    if (src_addr.sin_addr.s_addr == local_node_id) return;
+    struct olsrs_pkt_header *h = (struct olsrs_pkt_header *)buf;
+    if (ntohs(h->magic) == OLSRS_MAGIC && len >= (ssize_t)sizeof(*h)) {
+        if (h->sender_id == my_id) return;
 
-    struct olsrs_pkt_header *hdr = (struct olsrs_pkt_header *)buf;
-
-    /* Fall 1: Modernes olsrS-Paket */
-    if (ntohs(hdr->magic) == OLSRS_MAGIC && len >= (ssize_t)sizeof(struct olsrs_pkt_header)) {
-        if (hdr->sender_id == local_node_id) return;
-
-        if (hdr->msg_type == MSG_TYPE_TC) {
-            size_t offset = sizeof(struct olsrs_pkt_header);
-            while (offset + sizeof(struct olsrs_tc_link) <= (size_t)len) {
-                struct olsrs_tc_link *link = (struct olsrs_tc_link *)(buf + offset);
-                routing_update_link(hdr->sender_id, link->neighbor_id, link->speed_score);
-                offset += sizeof(struct olsrs_tc_link);
+        /* Multi-Hop Topology Control (TC) Link-Updates einlesen */
+        if (h->msg_type == MSG_TYPE_TC) {
+            size_t off = sizeof(*h);
+            while (off + sizeof(struct olsrs_tc_link) <= (size_t)len) {
+                struct olsrs_tc_link *l = (struct olsrs_tc_link *)(buf + off);
+                routing_update_link(h->sender_id, l->neighbor_id, l->speed_score);
+                off += sizeof(*l);
             }
             return;
         }
+        struct neighbor_entry *p = find_peer(h->sender_id, src.sin_addr, false);
+        if (!p) return;
+        p->last_seen = time(NULL);
 
-        struct neighbor_entry *nb = get_or_create_neighbor(hdr->sender_id, src_addr.sin_addr, false);
-        if (!nb) return;
-        nb->last_seen = time(NULL);
-
-        if (hdr->msg_type == MSG_TYPE_HELLO) {
-            uint16_t seq = ntohs(hdr->seq_num);
-            if (nb->pkts_expected > 0) {
-                uint16_t diff = (uint16_t)(seq - nb->last_seq);
-                nb->pkts_expected += (diff > 0) ? diff : 1;
+        /* HELLO-Paket: Empfangsrate und gemeldeten Speed-Score aktualisieren */
+        if (h->msg_type == MSG_TYPE_HELLO) {
+            uint16_t seq = ntohs(h->seq_num);
+            if (p->pkts_expected > 0) {
+                uint16_t diff = (uint16_t)(seq - p->last_seq);
+                p->pkts_expected += (diff > 0) ? diff : 1;
             } else {
-                nb->pkts_expected = 1;
+                p->pkts_expected = 1;
             }
-            nb->pkts_received++;
-            nb->last_seq = seq;
-
-            nb->packet_reliability = (float)nb->pkts_received / (float)nb->pkts_expected;
-            if (nb->packet_reliability > 1.0f) nb->packet_reliability = 1.0f;
-            nb->local_speed_score = calculate_speed_score(nb);
-
-            size_t offset = sizeof(struct olsrs_pkt_header);
-            while (offset + sizeof(struct olsrs_hello_neighbor) <= (size_t)len) {
-                struct olsrs_hello_neighbor *entry = (struct olsrs_hello_neighbor *)(buf + offset);
-                if (entry->neighbor_id == local_node_id) {
-                    nb->remote_speed_score = entry->speed_score;
-                }
-                offset += sizeof(struct olsrs_hello_neighbor);
+            p->pkts_received++;
+            p->last_seq = seq;
+            p->packet_reliability = (float)p->pkts_received / (float)p->pkts_expected;
+            if (p->packet_reliability > 1.0f) p->packet_reliability = 1.0f;
+            p->local_speed_score = calc_score(p);
+            /* Gemeldeten Gegen-Score aus dem HELLO-Paket auslesen */
+            size_t off = sizeof(*h);
+            while (off + sizeof(struct olsrs_hello_neighbor) <= (size_t)len) {
+                struct olsrs_hello_neighbor *e = (struct olsrs_hello_neighbor *)(buf + off);
+                if (e->neighbor_id == my_id) p->remote_speed_score = e->speed_score;
+                off += sizeof(*e);
             }
         }
-        else if (hdr->msg_type == MSG_TYPE_PROBE &&
-                 len >= (ssize_t)(sizeof(struct olsrs_pkt_header) + sizeof(struct olsrs_probe_pkt))) {
-            struct olsrs_probe_pkt *prb = (struct olsrs_probe_pkt *)(buf + sizeof(struct olsrs_pkt_header));
-            uint32_t pid = ntohl(prb->probe_id);
-            uint64_t now_ns = get_monotonic_ns();
-
-            if (prb->pkt_index == 0 || nb->rx_probe_id != pid) {
-                nb->rx_probe_id = pid;
-                nb->rx_probe_start_ns = now_ns;
-                nb->rx_probe_bytes = (uint32_t)len;
-                nb->rx_probe_count = 1;
+        /* Eingehenden 10-Minuten-Speedtest-Burst auf die Nanosekunde messen */
+        else if (h->msg_type == MSG_TYPE_PROBE &&
+                 len >= (ssize_t)(sizeof(*h) + sizeof(struct olsrs_probe_pkt))) {
+            struct olsrs_probe_pkt *b = (struct olsrs_probe_pkt *)(buf + sizeof(*h));
+            uint32_t pid = ntohl(b->probe_id);
+            uint64_t t = now_ns();
+            if (b->pkt_index == 0 || p->rx_probe_id != pid) {
+                p->rx_probe_id = pid;
+                p->rx_probe_start_ns = t;
+                p->rx_probe_bytes = (uint32_t)len;
+                p->rx_probe_count = 1;
             } else {
-                nb->rx_probe_bytes += (uint32_t)len;
-                nb->rx_probe_count++;
-
-                if (nb->rx_probe_count >= prb->total_pkts && now_ns > nb->rx_probe_start_ns) {
-                    double delta_sec = (double)(now_ns - nb->rx_probe_start_ns) / 1e9;
-                    double bits = (double)(nb->rx_probe_bytes - (uint32_t)len) * 8.0;
-                    float mbps = (float)((bits / delta_sec) / 1e6);
-                    if (mbps < 0.1f) mbps = 0.1f;
-
-                    send_probe_reply(sock_fd, src_addr.sin_addr, pid, mbps);
+                p->rx_probe_bytes += (uint32_t)len;
+                p->rx_probe_count++;
+                if (p->rx_probe_count >= b->total_pkts && t > p->rx_probe_start_ns) {
+                    float mbps = (float)(((double)(p->rx_probe_bytes - (uint32_t)len) * 8.0) /
+                                 ((double)(t - p->rx_probe_start_ns) / 1e9) / 1e6);
+                    send_reply(fd, src.sin_addr, pid, (mbps < 0.1f) ? 0.1f : mbps);
                 }
             }
         }
-        else if (hdr->msg_type == MSG_TYPE_PROBE_REPLY &&
-                 len >= (ssize_t)(sizeof(struct olsrs_pkt_header) + sizeof(struct olsrs_probe_reply))) {
-            struct olsrs_probe_reply *rep = (struct olsrs_probe_reply *)(buf + sizeof(struct olsrs_pkt_header));
-            if (nb->measured_bw_mbps <= 100.0f) {
-                nb->measured_bw_mbps = rep->measured_mbps;
-            } else {
-                nb->measured_bw_mbps = (rep->measured_mbps * 0.7f) + (nb->measured_bw_mbps * 0.3f);
-            }
-            nb->local_speed_score = calculate_speed_score(nb);
+
+        /* Gemessene Bandbreite aus Antwortpaket uebernehmen */
+        else if (h->msg_type == MSG_TYPE_PROBE_REPLY &&
+                 len >= (ssize_t)(sizeof(*h) + sizeof(struct olsrs_probe_reply))) {
+            struct olsrs_probe_reply *r = (struct olsrs_probe_reply *)(buf + sizeof(*h));
+            p->measured_bw_mbps = (p->measured_bw_mbps <= 100.0f)
+                ? r->measured_mbps
+                : (r->measured_mbps * 0.7f) + (p->measured_bw_mbps * 0.3f);
+            p->local_speed_score = calc_score(p);
         }
         return;
     }
 
-    /* Fall 2: Klassisches RFC-3626 olsrd v1 Paket (Legacy Reserve) */
-    uint16_t legacy_pkt_len = ntohs(*(uint16_t *)buf);
-    if (legacy_pkt_len == (uint16_t)len && len >= 8) {
-        struct neighbor_entry *nb = get_or_create_neighbor(src_addr.sin_addr.s_addr,
-                                                           src_addr.sin_addr, true);
-        if (!nb) return;
-        nb->last_seen = time(NULL);
-        nb->packet_reliability = 1.0f;
-        nb->local_speed_score = calculate_speed_score(nb);
+    /* Fall 2: Altes olsrd v1 Paket (wird als unterste Reserve <= 1.0 eingestuft) */
+    if (ntohs(*(uint16_t *)buf) == (uint16_t)len && len >= 8) {
+        struct neighbor_entry *p = find_peer(src.sin_addr.s_addr, src.sin_addr, true);
+        if (p) { p->last_seen = time(NULL); p->local_speed_score = calc_score(p); }
     }
 }
-
-static void send_hello_broadcast(int sock_fd) {
+/* Sendet regelmaessige HELLO- oder TC-Broadcasts ins Netz */
+static void send_bcast(int fd, uint8_t type) {
     uint8_t buf[1500];
-    struct olsrs_pkt_header *hdr = (struct olsrs_pkt_header *)buf;
+    struct olsrs_pkt_header *h = (struct olsrs_pkt_header *)buf;
+    h->magic = htons(OLSRS_MAGIC);
+    h->version = OLSRS_VERSION;
+    h->msg_type = type;
+    h->sender_id = my_id;
+    h->seq_num = htons(++my_seq);
 
-    hdr->magic = htons(OLSRS_MAGIC);
-    hdr->version = OLSRS_VERSION;
-    hdr->msg_type = MSG_TYPE_HELLO;
-    hdr->sender_id = local_node_id;
-    hdr->seq_num = htons(++local_seq_num);
-
-    size_t offset = sizeof(struct olsrs_pkt_header);
+    size_t off = sizeof(*h);
     for (int i = 0; i < MAX_NEIGHBORS; i++) {
-        if (!neighbors[i].active) continue;
-        if (offset + sizeof(struct olsrs_hello_neighbor) > sizeof(buf)) break;
-
-        struct olsrs_hello_neighbor *entry = (struct olsrs_hello_neighbor *)(buf + offset);
-        entry->neighbor_id = neighbors[i].node_id;
-        entry->speed_score = neighbors[i].local_speed_score;
-        offset += sizeof(struct olsrs_hello_neighbor);
+        if (!peers[i].active || peers[i].local_speed_score <= 0.0f) continue;
+        if (off + 8 > sizeof(buf)) break;
+        *(uint32_t *)(buf + off) = peers[i].node_id;
+        *(float *)(buf + off + 4) = peers[i].local_speed_score;
+        off += 8;
     }
+    if (type == MSG_TYPE_TC && off == sizeof(*h)) return;
+    h->payload_len = htons((uint16_t)(off - sizeof(*h)));
 
-    hdr->payload_len = htons((uint16_t)(offset - sizeof(struct olsrs_pkt_header)));
-
-    struct sockaddr_in bcast_addr;
-    memset(&bcast_addr, 0, sizeof(bcast_addr));
-    bcast_addr.sin_family = AF_INET;
-    bcast_addr.sin_port = htons(OLSRS_PORT);
-    bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-
-    sendto(sock_fd, buf, offset, 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
+    struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(OLSRS_PORT) };
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(fd, buf, off, 0, (struct sockaddr *)&dst, sizeof(dst));
 }
-
-/* Topology Control (TC) Broadcast: Teilt eigene Speed-Links dem gesamten Mesh mit */
-static void send_tc_broadcast(int sock_fd) {
-    uint8_t buf[1500];
-    struct olsrs_pkt_header *hdr = (struct olsrs_pkt_header *)buf;
-
-    hdr->magic = htons(OLSRS_MAGIC);
-    hdr->version = OLSRS_VERSION;
-    hdr->msg_type = MSG_TYPE_TC;
-    hdr->sender_id = local_node_id;
-    hdr->seq_num = htons(++local_seq_num);
-
-    size_t offset = sizeof(struct olsrs_pkt_header);
-    for (int i = 0; i < MAX_NEIGHBORS; i++) {
-        if (!neighbors[i].active || neighbors[i].local_speed_score <= 0.0f) continue;
-        if (offset + sizeof(struct olsrs_tc_link) > sizeof(buf)) break;
-
-        struct olsrs_tc_link *link = (struct olsrs_tc_link *)(buf + offset);
-        link->neighbor_id = neighbors[i].node_id;
-        link->speed_score = neighbors[i].local_speed_score;
-        offset += sizeof(struct olsrs_tc_link);
-    }
-
-    if (offset == sizeof(struct olsrs_pkt_header)) return; /* Keine Nachbarn zu melden */
-
-    hdr->payload_len = htons((uint16_t)(offset - sizeof(struct olsrs_pkt_header)));
-
-    struct sockaddr_in bcast_addr;
-    memset(&bcast_addr, 0, sizeof(bcast_addr));
-    bcast_addr.sin_family = AF_INET;
-    bcast_addr.sin_port = htons(OLSRS_PORT);
-    bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-
-    sendto(sock_fd, buf, offset, 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
-}
-
-static void run_periodic_tasks(int sock_fd) {
+/* Prueft Timeouts, startet alle 10 Min den Mini-Speedtest und berechnet Routen */
+static void tick_tasks(int fd) {
     time_t now = time(NULL);
-
-    printf("\n=== olsrS Status (Offene Speed-Skala: hoch = besser) ===\n");
     for (int i = 0; i < MAX_NEIGHBORS; i++) {
-        if (!neighbors[i].active) continue;
-
-        if (now - neighbors[i].last_seen > NEIGHBOR_TIMEOUT_SEC) {
-            neighbors[i].active = false;
-            continue;
+        if (!peers[i].active) continue;
+        if (now - peers[i].last_seen > NEIGHBOR_TIMEOUT_SEC) { peers[i].active = false; continue; }
+        if (!peers[i].is_legacy_olsrd && (now - peers[i].last_probe_sent >= PROBE_INTERVAL_SEC)) {
+            run_probe(fd, &peers[i]);
         }
-
-        if (!neighbors[i].is_legacy_olsrd &&
-            (now - neighbors[i].last_probe_sent >= PROBE_INTERVAL_SEC)) {
-            send_speed_probe_burst(sock_fd, &neighbors[i]);
-        }
-
-        char ip_str[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &neighbors[i].ip_addr, ip_str, sizeof(ip_str));
-
-        printf("Nachbar %-15s | Typ: %-7s | Gemessen: %9.1f Mbit/s | Score S: %10.2f\n",
-               ip_str,
-               neighbors[i].is_legacy_olsrd ? "LEGACY" : "olsrS",
-               neighbors[i].measured_bw_mbps,
-               neighbors[i].local_speed_score);
     }
-
     routing_cleanup_expired();
-    routing_calculate_table(local_node_id, neighbors);
+    routing_calculate_table(my_id, peers);
     routing_print_table();
 }
-
+/* Hauptprogramm: Oeffnet UDP-Socket auf Port 698 und startet den Event-Loop */
 int main(int argc, char *argv[]) {
     openlog("olsrsd", LOG_PID | LOG_CONS, LOG_DAEMON);
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    signal(SIGINT, on_stop);
+    signal(SIGTERM, on_stop);
     routing_init();
 
-    if (argc > 1) {
-        inet_pton(AF_INET, argv[1], &local_node_id);
-    } else {
-        inet_pton(AF_INET, "10.0.0.1", &local_node_id);
-    }
+    inet_pton(AF_INET, (argc > 1) ? argv[1] : "10.0.0.1", &my_id);
 
-    int sock_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    if (sock_fd < 0) {
-        perror("socket");
-        return 1;
-    }
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) { perror("socket"); return 1; }
 
     int opt = 1;
-    setsockopt(sock_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    setsockopt(sock_fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
 
-    struct sockaddr_in bind_addr;
-    memset(&bind_addr, 0, sizeof(bind_addr));
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_port = htons(OLSRS_PORT);
-    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(OLSRS_PORT) };
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind"); close(fd); return 1;
+    }
 
-    if (bind(sock_fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-        perror("bind (Port 698 benoetigt Root-Rechte)");
-        close(sock_fd);
-        return 1;
-            time_t last_hello = 0;
-    time_t last_tc = 0;
-    syslog(LOG_INFO, "olsrsd gestartet (Port %d, Probe-Intervall %ds)", OLSRS_PORT, PROBE_INTERVAL_SEC);
+    int ep = epoll_create1(0);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
 
-    while (running) {
-        int nfds = epoll_wait(epoll_fd, events, 8, 500);
+    struct epoll_event *evs = calloc(8, sizeof(*evs));
+    if (!evs) { close(ep); close(fd); return 1; }
 
-        for (int i = 0; i < nfds; i++) {
-            if (events[i].data.fd == sock_fd) {
-                process_incoming_packet(sock_fd);
-            }
+    time_t t_hello = 0, t_tc = 0;
+    while (active) {
+        int n = epoll_wait(ep, evs, 8, 500);
+        for (int i = 0; i < n; i++) {
+            if (evs[i].data.fd == fd) handle_rx(fd);
         }
-
         time_t now = time(NULL);
-        if (now - last_hello >= HELLO_INTERVAL_SEC) {
-            send_hello_broadcast(sock_fd);
-            run_periodic_tasks(sock_fd);
-            last_hello = now;
-        }
-        if (now - last_tc >= TC_INTERVAL_SEC) {
-            send_tc_broadcast(sock_fd);
-            last_tc = now;
-        }
+        if (now - t_hello >= HELLO_INTERVAL_SEC) { send_bcast(fd, MSG_TYPE_HELLO); tick_tasks(fd); t_hello = now; }
+        if (now - t_tc >= TC_INTERVAL_SEC) { send_bcast(fd, MSG_TYPE_TC); t_tc = now; }
     }
 
-    syslog(LOG_INFO, "olsrsd sauber beendet.");
-    free(events);
-    close(epoll_fd);
-    close(sock_fd);
-    closelog();
+    free(evs); close(ep); close(fd); closelog();
     return 0;
-}
-
-    }
-
-    int epoll_fd = epoll_create1(0);
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.fd = sock_fd;
-    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sock_fd, &ev);
-
-    struct epoll_event *events = calloc(8, sizeof(struct epoll_event));
-if (!events) {
-close(epoll_fd);
-close(sock_fd);
-return 1;
 }
