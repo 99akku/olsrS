@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "olsrs.h"
+#include "routing.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,10 +65,9 @@ static struct neighbor_entry *get_or_create_neighbor(uint32_t node_id, struct in
     nb->ip_addr = ip;
     nb->is_legacy_olsrd = is_legacy;
     nb->packet_reliability = 1.0f;
-    /* Startwert bis der erste 10-Minuten-Test gelaufen ist (Reserve = 1.0, olsrS = 100.0) */
     nb->measured_bw_mbps = is_legacy ? 1.0f : 100.0f;
     nb->last_seen = time(NULL);
-    nb->last_probe_sent = 0; /* Sofort beim ersten Durchlauf einmal messen */
+    nb->last_probe_sent = 0;
 
     char ip_str[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &ip, ip_str, sizeof(ip_str));
@@ -133,7 +133,7 @@ static void send_probe_reply(int sock_fd, struct in_addr dst_ip, uint32_t probe_
     sendto(sock_fd, buf, sizeof(buf), 0, (struct sockaddr *)&dst, sizeof(dst));
 }
 /* =========================================================================
- * PAKET-EMPFANG (HELLO, 10-Min-PROBE, PROBE_REPLY & Legacy olsrd v1)
+ * PAKET-EMPFANG (HELLO, TC, 10-Min-PROBE, PROBE_REPLY & Legacy olsrd v1)
  * ========================================================================= */
 static void process_incoming_packet(int sock_fd) {
     uint8_t buf[2048];
@@ -149,6 +149,18 @@ static void process_incoming_packet(int sock_fd) {
 
     /* Fall 1: Modernes olsrS-Paket */
     if (ntohs(hdr->magic) == OLSRS_MAGIC && len >= (ssize_t)sizeof(struct olsrs_pkt_header)) {
+        if (hdr->sender_id == local_node_id) return;
+
+        if (hdr->msg_type == MSG_TYPE_TC) {
+            size_t offset = sizeof(struct olsrs_pkt_header);
+            while (offset + sizeof(struct olsrs_tc_link) <= (size_t)len) {
+                struct olsrs_tc_link *link = (struct olsrs_tc_link *)(buf + offset);
+                routing_update_link(hdr->sender_id, link->neighbor_id, link->speed_score);
+                offset += sizeof(struct olsrs_tc_link);
+            }
+            return;
+        }
+
         struct neighbor_entry *nb = get_or_create_neighbor(hdr->sender_id, src_addr.sin_addr, false);
         if (!nb) return;
         nb->last_seen = time(NULL);
@@ -259,11 +271,45 @@ static void send_hello_broadcast(int sock_fd) {
     sendto(sock_fd, buf, offset, 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
 }
 
+/* Topology Control (TC) Broadcast: Teilt eigene Speed-Links dem gesamten Mesh mit */
+static void send_tc_broadcast(int sock_fd) {
+    uint8_t buf[1500];
+    struct olsrs_pkt_header *hdr = (struct olsrs_pkt_header *)buf;
+
+    hdr->magic = htons(OLSRS_MAGIC);
+    hdr->version = OLSRS_VERSION;
+    hdr->msg_type = MSG_TYPE_TC;
+    hdr->sender_id = local_node_id;
+    hdr->seq_num = htons(++local_seq_num);
+
+    size_t offset = sizeof(struct olsrs_pkt_header);
+    for (int i = 0; i < MAX_NEIGHBORS; i++) {
+        if (!neighbors[i].active || neighbors[i].local_speed_score <= 0.0f) continue;
+        if (offset + sizeof(struct olsrs_tc_link) > sizeof(buf)) break;
+
+        struct olsrs_tc_link *link = (struct olsrs_tc_link *)(buf + offset);
+        link->neighbor_id = neighbors[i].node_id;
+        link->speed_score = neighbors[i].local_speed_score;
+        offset += sizeof(struct olsrs_tc_link);
+    }
+
+    if (offset == sizeof(struct olsrs_pkt_header)) return; /* Keine Nachbarn zu melden */
+
+    hdr->payload_len = htons((uint16_t)(offset - sizeof(struct olsrs_pkt_header)));
+
+    struct sockaddr_in bcast_addr;
+    memset(&bcast_addr, 0, sizeof(bcast_addr));
+    bcast_addr.sin_family = AF_INET;
+    bcast_addr.sin_port = htons(OLSRS_PORT);
+    bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+    sendto(sock_fd, buf, offset, 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
+}
+
 static void run_periodic_tasks(int sock_fd) {
     time_t now = time(NULL);
-    struct neighbor_entry *best_gw = NULL;
 
-    printf("\n--- olsrS Routing-Status (10-Min-Probe aktiv, hoch = besser) ---\n");
+    printf("\n=== olsrS Status (Offene Speed-Skala: hoch = besser) ===\n");
     for (int i = 0; i < MAX_NEIGHBORS; i++) {
         if (!neighbors[i].active) continue;
 
@@ -285,23 +331,18 @@ static void run_periodic_tasks(int sock_fd) {
                neighbors[i].is_legacy_olsrd ? "LEGACY" : "olsrS",
                neighbors[i].measured_bw_mbps,
                neighbors[i].local_speed_score);
-
-        if (!best_gw || neighbors[i].local_speed_score > best_gw->local_speed_score) {
-            best_gw = &neighbors[i];
-        }
     }
 
-    if (best_gw) {
-        char best_ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &best_gw->ip_addr, best_ip, sizeof(best_ip));
-        printf("=> Aktiver Hauptpfad: %s (Score: %.2f)\n", best_ip, best_gw->local_speed_score);
-    }
+    routing_cleanup_expired();
+    routing_calculate_table(local_node_id, neighbors);
+    routing_print_table();
 }
 
 int main(int argc, char *argv[]) {
     openlog("olsrsd", LOG_PID | LOG_CONS, LOG_DAEMON);
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+    routing_init();
 
     if (argc > 1) {
         inet_pton(AF_INET, argv[1], &local_node_id);
@@ -339,36 +380,8 @@ int main(int argc, char *argv[]) {
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sock_fd, &ev);
 
     struct epoll_event *events = calloc(8, sizeof(struct epoll_event));
-    if (!events) {
-        close(epoll_fd);
-        close(sock_fd);
-        return 1;
-    }
-
-    time_t last_hello = 0;
-    syslog(LOG_INFO, "olsrsd gestartet (Port %d, Probe-Intervall %ds)", OLSRS_PORT, PROBE_INTERVAL_SEC);
-
-    while (running) {
-        int nfds = epoll_wait(epoll_fd, events, 8, 500);
-
-        for (int i = 0; i < nfds; i++) {
-            if (events[i].data.fd == sock_fd) {
-                process_incoming_packet(sock_fd);
-            }
-        }
-
-        time_t now = time(NULL);
-        if (now - last_hello >= HELLO_INTERVAL_SEC) {
-            send_hello_broadcast(sock_fd);
-            run_periodic_tasks(sock_fd);
-            last_hello = now;
-        }
-    }
-
-    syslog(LOG_INFO, "olsrsd sauber beendet.");
-    free(events);
-    close(epoll_fd);
-    close(sock_fd);
-    closelog();
-    return 0;
+if (!events) {
+close(epoll_fd);
+close(sock_fd);
+return 1;
 }
