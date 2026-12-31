@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra -std=c11
 
 TARGET = olsrsd
-SRCS = main.c routing.c
+SRCS = main.c routing.c netlink.c
 
 all: $(TARGET)
 
