@@ -14,7 +14,7 @@ define Package/olsrsd
   CATEGORY:=Network
   SUBMENU:=Routing and Redirection
   TITLE:=olsrS Speed-First Mesh Routing Daemon
-  URL:=https://github.com
+  URL:=https://github.com/99akku/olsrS
 endef
 
 define Package/olsrsd/description
@@ -26,6 +26,10 @@ define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) ../olsrs.h $(PKG_BUILD_DIR)/
 	$(CP) ../main.c $(PKG_BUILD_DIR)/
+	$(CP) ../routing.h $(PKG_BUILD_DIR)/
+	$(CP) ../routing.c $(PKG_BUILD_DIR)/
+	$(CP) ../netlink.h $(PKG_BUILD_DIR)/
+	$(CP) ../netlink.c $(PKG_BUILD_DIR)/
 	$(CP) ../Makefile $(PKG_BUILD_DIR)/
 endef
 
