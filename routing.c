@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include "netlink.h"
 
 static struct topology_link topo_links[MAX_TOPOLOGY_LINKS];
 static struct route_entry   routing_table[MAX_ROUTING_NODES];
@@ -145,6 +146,7 @@ void routing_calculate_table(uint32_t local_id, const struct neighbor_entry *nei
         routing_table[route_count].next_hop_id = first_hop[i];
         routing_table[route_count].path_speed_score = best_score[i];
         routing_table[route_count].hop_count = hops[i];
+        netlink_set_host_route(nodes[i], first_hop[i], (uint32_t)hops[i]);
         route_count++;
     }
 }
