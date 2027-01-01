@@ -30,6 +30,6 @@ make
 - [x] Dual-Stack UDP-Listener (olsrS + Legacy-olsrd Erkennung)
 - [x] Nach oben offene Speed-Score-Berechnung
 - [x] Periodischer 10-Minuten-Mini-Speedtest (Nanosekunden-Burst-Messung)
-- [ ] Multi-Hop Topology Control (`TC`) & Modified-Dijkstra
-- [ ] Direkte Linux-Kernel-Routen via `rtnetlink`
-- [ ] OpenWrt-Paket-Setup (`Makefile` & `procd` Init-Skript)
+- [x ] Multi-Hop Topology Control (`TC`) & Modified-Dijkstra
+- [x ] Direkte Linux-Kernel-Routen via `rtnetlink`
+- [x ] OpenWrt-Paket-Setup (`Makefile` & `procd` Init-Skript)
